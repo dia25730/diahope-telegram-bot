@@ -1,6 +1,8 @@
 import hmac
+import json
 import logging
 import os
+from pathlib import Path
 from urllib.parse import urlparse
 
 import requests
@@ -14,6 +16,7 @@ if not TOKEN:
     raise RuntimeError("TELEGRAM_BOT_TOKEN must be configured.")
 
 WEBSITE_URL = os.environ.get("DIAHOPE_WEBSITE_URL", "").strip()
+WELCOME_VIDEO_URL = os.environ.get("DIAHOPE_WELCOME_VIDEO_URL", "").strip()
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "").strip()
 if not WEBHOOK_SECRET:
     raise RuntimeError("WEBHOOK_SECRET must be configured.")
@@ -27,6 +30,15 @@ WELCOME = (
     "እንኳን ወደ ዳያሆፕ ክርስቲያን ፋውንዴሽን በደህና መጡ!\n"
     "እያንዳንዱ ሕፃን ፍቅር፣ ክብር፣ አካታችነትና ተስፋ ይገባዋል።"
 )
+
+WELCOME_CAPTION = (
+    "💜 Welcome to Diahope Christ Foundation!\n\n"
+    "Every child deserves love, dignity, inclusion, and hope. We are grateful "
+    "you are here. Explore our mission, share a prayer request, or learn how "
+    "we support children and families through Christ’s love.\n\n"
+    "እንኳን ወደ ዳያሆፕ ክርስቲያን ፋውንዴሽን በደህና መጡ!"
+)
+WELCOME_VIDEO_PATH = Path(__file__).resolve().with_name("diahope_welcome.mp4")
 
 REPLIES = {
     "/about": (
@@ -135,6 +147,107 @@ def send_message(chat_id, text, include_website=False, include_miniapp=False):
     response = requests.post(f"{API}/sendMessage", json=payload, timeout=20)
     response.raise_for_status()
 
+
+def _welcome_keyboard():
+    mini_app_url = _mini_app_url()
+    if not mini_app_url:
+        raise RuntimeError(
+            "MINI_APP_URL or an HTTPS RENDER_EXTERNAL_URL is required for /start."
+        )
+
+    prayer_url = f"{mini_app_url.split('#', 1)[0]}#prayer"
+    keyboard = [
+        [{
+            "text": "Explore Diahope",
+            "web_app": {"url": mini_app_url},
+        }],
+        [{
+            "text": "Submit a Prayer Request",
+            "web_app": {"url": prayer_url},
+        }],
+        [{
+            "text": "About the Foundation",
+            "callback_data": "about",
+        }],
+        [{
+            "text": "Get Help",
+            "callback_data": "help",
+        }],
+    ]
+
+    if _is_web_url(WEBSITE_URL):
+        keyboard.append([{
+            "text": "Visit Diahope website 🌐",
+            "url": WEBSITE_URL,
+        }])
+
+    return {"inline_keyboard": keyboard}
+
+
+def send_welcome_video(chat_id):
+    payload = {
+        "chat_id": str(chat_id),
+        "caption": WELCOME_CAPTION,
+        "reply_markup": _welcome_keyboard(),
+    }
+
+    if WELCOME_VIDEO_URL:
+        if not _is_https_url(WELCOME_VIDEO_URL):
+            raise RuntimeError("DIAHOPE_WELCOME_VIDEO_URL must be a public HTTPS URL.")
+        response = requests.post(
+            f"{API}/sendVideo",
+            json={**payload, "video": WELCOME_VIDEO_URL},
+            timeout=60,
+        )
+    else:
+        if not WELCOME_VIDEO_PATH.is_file():
+            raise FileNotFoundError(
+                "Set DIAHOPE_WELCOME_VIDEO_URL or place diahope_welcome.mp4 beside bot.py."
+            )
+        with WELCOME_VIDEO_PATH.open("rb") as video_file:
+            response = requests.post(
+                f"{API}/sendVideo",
+                data={
+                    **payload,
+                    "reply_markup": json.dumps(payload["reply_markup"]),
+                },
+                files={
+                    "video": (
+                        WELCOME_VIDEO_PATH.name,
+                        video_file,
+                        "video/mp4",
+                    ),
+                },
+                timeout=60,
+            )
+
+    response.raise_for_status()
+
+
+def _handle_callback_query(callback_query):
+    callback_id = callback_query.get("id")
+    callback_data = callback_query.get("data")
+    message = callback_query.get("message") or {}
+    chat = message.get("chat") or {}
+    chat_id = chat.get("id")
+
+    if callback_id:
+        response = requests.post(
+            f"{API}/answerCallbackQuery",
+            json={"callback_query_id": callback_id},
+            timeout=20,
+        )
+        response.raise_for_status()
+
+    command_by_button = {
+        "about": "/about",
+        "help": "/help",
+    }
+    command = command_by_button.get(callback_data)
+    if chat_id and command:
+        send_message(chat_id, REPLIES[command])
+
+
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 1_000_000
 from miniapp import miniapp_bp
@@ -152,6 +265,12 @@ def telegram_webhook():
         return "Unauthorized", 401
 
     update = request.get_json(silent=True) or {}
+
+    callback_query = update.get("callback_query")
+    if isinstance(callback_query, dict):
+        _handle_callback_query(callback_query)
+        return "OK", 200
+
     message = update.get("message", {})
     chat = message.get("chat", {})
     chat_id = chat.get("id")
@@ -162,12 +281,7 @@ def telegram_webhook():
 
     command = text.split()[0].split("@")[0].lower()
     if command == "/start":
-        send_message(
-            chat_id,
-            WELCOME,
-            include_website=True,
-            include_miniapp=True,
-        )
+        send_welcome_video(chat_id)
     elif command in REPLIES:
         send_message(chat_id, REPLIES[command])
     elif text.startswith("/"):

@@ -4,8 +4,10 @@ import importlib
 import json
 import os
 import sys
+import tempfile
 import time
 import unittest
+from pathlib import Path
 from urllib.parse import urlencode
 from unittest.mock import patch
 
@@ -117,6 +119,7 @@ class BotIntegrationTests(unittest.TestCase):
             "WEBHOOK_SECRET": "test-webhook-secret",
             "RENDER_EXTERNAL_URL": "https://diahope-test.onrender.com",
             "DIAHOPE_WEBSITE_URL": "https://diahope.example.org",
+            "DIAHOPE_WELCOME_VIDEO_URL": "",
             "MINI_APP_URL": "",
             "PORT": "10000",
         })
@@ -124,9 +127,13 @@ class BotIntegrationTests(unittest.TestCase):
         sys.modules.pop("bot", None)
         self.bot = importlib.import_module("bot")
         self.client = self.bot.app.test_client()
+        self.video_dir = tempfile.TemporaryDirectory()
+        self.bot.WELCOME_VIDEO_PATH = Path(self.video_dir.name) / "diahope_welcome.mp4"
+        self.bot.WELCOME_VIDEO_PATH.write_bytes(b"test-video")
 
     def tearDown(self):
         sys.modules.pop("bot", None)
+        self.video_dir.cleanup()
         self.env.stop()
 
     def test_app_serves_the_mini_app_and_health_route(self):
@@ -134,22 +141,106 @@ class BotIntegrationTests(unittest.TestCase):
         response = self.client.get("/app")
         self.assertEqual(response.status_code, 200)
         self.assertIn(b'id="prayerForm"', response.data)
+        self.assertIn(b'id="prayer"', response.data)
         response.close()
 
-    def test_start_keeps_welcome_and_adds_mini_app_button(self):
+    def test_start_sends_video_caption_and_four_feature_buttons(self):
+        uploaded_video = []
         with patch.object(self.bot.requests, "post") as send:
             send.return_value.raise_for_status.return_value = None
+            send.side_effect = lambda *args, **kwargs: (
+                uploaded_video.append(kwargs["files"]["video"][1].read()),
+                send.return_value,
+            )[1]
             response = self.client.post(
                 "/telegram",
                 headers={"X-Telegram-Bot-Api-Secret-Token": "test-webhook-secret"},
                 json={"message": {"chat": {"id": 101}, "text": "/start"}},
             )
         self.assertEqual(response.status_code, 200)
-        payload = send.call_args.kwargs["json"]
-        self.assertIn("Welcome to Diahope", payload["text"])
-        buttons = payload["reply_markup"]["inline_keyboard"]
-        self.assertEqual(buttons[0][0]["web_app"]["url"], "https://diahope-test.onrender.com/app")
-        self.assertTrue(any("url" in row[0] for row in buttons))
+        self.assertTrue(send.call_args.args[0].endswith("/sendVideo"))
+        payload = send.call_args.kwargs["data"]
+        self.assertIn("Welcome to Diahope Christ Foundation", payload["caption"])
+        self.assertIn("Every child deserves love", payload["caption"])
+        buttons = json.loads(payload["reply_markup"])["inline_keyboard"]
+        self.assertEqual(buttons[0][0]["text"], "Explore Diahope")
+        self.assertEqual(
+            buttons[0][0]["web_app"]["url"],
+            "https://diahope-test.onrender.com/app",
+        )
+        self.assertEqual(buttons[1][0]["text"], "Submit a Prayer Request")
+        self.assertEqual(
+            buttons[1][0]["web_app"]["url"],
+            "https://diahope-test.onrender.com/app#prayer",
+        )
+        self.assertEqual(buttons[2][0], {
+            "text": "About the Foundation",
+            "callback_data": "about",
+        })
+        self.assertEqual(buttons[3][0], {
+            "text": "Get Help",
+            "callback_data": "help",
+        })
+        self.assertEqual(buttons[4][0]["url"], "https://diahope.example.org")
+        media = send.call_args.kwargs["files"]["video"]
+        self.assertEqual(media[0], "diahope_welcome.mp4")
+        self.assertEqual(media[2], "video/mp4")
+        self.assertEqual(uploaded_video, [b"test-video"])
+
+    def test_start_uses_configured_public_https_video_url(self):
+        self.bot.WELCOME_VIDEO_URL = "https://cdn.example.org/diahope_welcome.mp4"
+        with patch.object(self.bot.requests, "post") as send:
+            send.return_value.raise_for_status.return_value = None
+            response = self.client.post(
+                "/telegram",
+                headers={"X-Telegram-Bot-Api-Secret-Token": "test-webhook-secret"},
+                json={"message": {"chat": {"id": 202}, "text": "/start"}},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(send.call_args.args[0].endswith("/sendVideo"))
+        self.assertEqual(
+            send.call_args.kwargs["json"]["video"],
+            "https://cdn.example.org/diahope_welcome.mp4",
+        )
+
+    def test_about_and_help_buttons_call_existing_replies(self):
+        for button, expected in (
+            ("about", "Diahope Christ Foundation"),
+            ("help", "/start — Welcome"),
+        ):
+            with self.subTest(button=button):
+                with patch.object(self.bot.requests, "post") as send:
+                    send.return_value.raise_for_status.return_value = None
+                    response = self.client.post(
+                        "/telegram",
+                        headers={
+                            "X-Telegram-Bot-Api-Secret-Token": "test-webhook-secret"
+                        },
+                        json={
+                            "callback_query": {
+                                "id": f"callback-{button}",
+                                "data": button,
+                                "message": {"chat": {"id": 101}},
+                            }
+                        },
+                    )
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(send.call_count, 2)
+                self.assertTrue(send.call_args_list[0].args[0].endswith(
+                    "/answerCallbackQuery"
+                ))
+                reply = send.call_args_list[1].kwargs["json"]
+                self.assertEqual(reply["chat_id"], 101)
+                self.assertIn(expected, reply["text"])
+
+    def test_start_rejects_insecure_video_url(self):
+        self.bot.WELCOME_VIDEO_URL = "http://cdn.example.org/diahope_welcome.mp4"
+        with patch.object(self.bot.requests, "post") as send:
+            with self.assertRaisesRegex(RuntimeError, "public HTTPS"):
+                self.bot.send_welcome_video(202)
+
+        send.assert_not_called()
 
     def test_wrong_webhook_secret_is_rejected(self):
         response = self.client.post(
